@@ -5,9 +5,9 @@ Writes domain_state.domain_score from each domain's presence across metricdb
 golden batches. Designed to run after every new metric batch arrives.
 
 Tiers (highest wins):
-    1.0   T0  domain appeared in EVERY metric batch
-    0.95  T1  domain appeared in the LAST 2 metric batches (consecutive by id),
-              and is not already in T0
+    1.0   T0  domain appeared in EVERY non-empty metric batch
+    0.95  T1  domain appeared in the LAST 2 non-empty metric batches, and is
+              not already in T0
     0.8   T2  domain appeared in any metric batch, and is not in T0 or T1
     0.0   T3  default — domain never appeared in any metric batch
 
@@ -16,8 +16,13 @@ Strategy:
     2. Apply the production sharder's shard_key() so each host collapses to the
        same key that domain_state.domain uses (eTLD+1 for non-split subdomains,
        full host for entries in the `shard_split_subdomain` DB whitelist).
-    3. Compute T0 / T1 / T2 disjoint sets.
-    4. In one crawlerdb transaction:
+    3. Drop empty batches (no metric_url rows). A failed metric run still
+       inserts a metric_batches row with 0 queries (e.g. batch 22 on
+       2026-11-16, and batches 10-17); counting it made T0/T1 impossible and
+       flattened every golden domain to 0.8. Set
+       GOLDEN_TIER_INCLUDE_EMPTY_BATCHES=1 to restore the old behaviour.
+    4. Compute T0 / T1 / T2 disjoint sets.
+    5. In one crawlerdb transaction:
         a. Reset every row whose domain_score is currently {1.0, 0.95, 0.8}
            back to 0.0 (so domains that have dropped out of any tier are
            demoted correctly).
@@ -31,6 +36,7 @@ Usage:
 
 import argparse
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -95,6 +101,29 @@ def collapse_to_domain_keys(
 def fetch_all_batch_ids(metric_cur) -> list[int]:
     metric_cur.execute("SELECT id FROM metric_batches ORDER BY id ASC")
     return [r[0] for r in metric_cur.fetchall()]
+
+
+def include_empty_batches_from_env() -> bool:
+    """Kill switch: GOLDEN_TIER_INCLUDE_EMPTY_BATCHES=1 restores the old
+    behaviour (every metric_batches row counts, even with no URLs)."""
+    return os.environ.get("GOLDEN_TIER_INCLUDE_EMPTY_BATCHES", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def nonempty_batch_ids(
+    all_batch_ids: list[int],
+    domain_batches: dict[str, set[int]],
+) -> tuple[list[int], list[int]]:
+    """Split batch ids into (non-empty, empty), both in ascending id order.
+    A batch is non-empty when at least one metric_url host maps to it. An
+    empty batch has no domains, so it must not change any domain's tier."""
+    seen: set[int] = set()
+    for batches in domain_batches.values():
+        seen.update(batches)
+    kept = [b for b in all_batch_ids if b in seen]
+    empty = [b for b in all_batch_ids if b not in seen]
+    return kept, empty
 
 
 def classify_tiers(
@@ -195,6 +224,18 @@ def main():
 
         all_batch_ids = fetch_all_batch_ids(metric_cur)
         log.info("  metric batches: %s", all_batch_ids)
+
+        if include_empty_batches_from_env():
+            log.info(
+                "golden_tier.skip_empty_batches_disabled "
+                "reason=GOLDEN_TIER_INCLUDE_EMPTY_BATCHES"
+            )
+        else:
+            all_batch_ids, empty = nonempty_batch_ids(all_batch_ids, domain_batches)
+            log.info(
+                "golden_tier.skip_empty_batches_enabled skipped=%s kept=%d",
+                empty, len(all_batch_ids),
+            )
 
         t0, t1, t2 = classify_tiers(domain_batches, all_batch_ids)
         untiered = len(domain_batches) - len(t0) - len(t1) - len(t2)

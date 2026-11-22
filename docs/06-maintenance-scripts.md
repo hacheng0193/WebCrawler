@@ -200,10 +200,11 @@ the router and the sitemap patroller import from there. Sitemap-specific
 - Recurring job (intended daily; new metric batches land roughly every two weeks so daily is comfortably more frequent than needed).
 - Writes `domain_state.domain_score` from each domain's presence across `metric_batches`.
 - Tiers (highest wins):
-  - `1.0` (T0) — domain appears in every metric batch.
-  - `0.95` (T1) — domain appears in the last 2 metric batches (consecutive by batch id), and is not T0.
+  - `1.0` (T0) — domain appears in every non-empty metric batch.
+  - `0.95` (T1) — domain appears in the last 2 non-empty metric batches, and is not T0.
   - `0.8` (T2) — domain appears in any metric batch, and is not T0 / T1.
   - `0.0` (T3) — default; domain never appeared in a golden batch.
+- Empty batches are ignored: a `metric_batches` row with no `metric_url` rows (a failed metric run, e.g. batch 22 on 2026-11-16 and batches 10–17) does not count toward T0/T1. Each run logs `golden_tier.skip_empty_batches_enabled skipped=[...]`. Kill switch: `GOLDEN_TIER_INCLUDE_EMPTY_BATCHES=1` restores the old behaviour (logs `golden_tier.skip_empty_batches_disabled`).
 - Host collapse: hosts in `metric_url` go through `libs.db.sharding.key.shard_key(host, split_subdomains)`, the same key used by the rest of the pipeline. Non-split subdomains roll up to eTLD+1; entries in `shard_split.yaml` stay as full host. This guarantees the tier is applied to the same `domain_state` row that URLs in that domain point to.
 - Idempotent: previously tier-scored rows (`domain_score IN (1.0, 0.95, 0.8)`) are reset to `0.0` before re-application, so domains that drop out of a tier are demoted correctly.
 - Whole run executes in a single transaction (`commit` on success, `rollback` on any exception).
