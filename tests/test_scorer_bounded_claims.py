@@ -106,3 +106,60 @@ def test_statement_timeout_cannot_be_disabled():
     for value in (0, -1):
         with pytest.raises(ValueError, match="statement_timeout_sec"):
             ranker(statement_timeout_sec=value)
+
+
+# --- backfill seek cursor (rescore_before + rescore_cursor_reset_sec) ---
+
+T = "2026-12-01T06:54:00+00:00"
+
+
+def test_cursor_off_keeps_the_plain_discovery_query():
+    for kwargs in ({"rescore_before": T}, {"rescore_before": T, "rescore_cursor_reset_sec": 0},
+                   {"rescore_cursor_reset_sec": 1800}):
+        cur = Cursor([[]])
+        r = ranker(**kwargs)
+        assert not r.seek_cursor_enabled
+        r._claim_steering_batch(cur, 7)
+        query, params = cur.executed[0]
+        assert "unnest" not in query and "CROSS JOIN LATERAL" in query
+        assert params[-3:] == (3, 7, 3)
+
+
+def test_cursor_search_records_oldest_pending_and_skips_finished_domains():
+    r = ranker(rescore_before=T, rescore_cursor_reset_sec=1800)
+    lo = "2026-11-20 00:00:00+00"
+    cur = Cursor([[("a", None, None, None), ("b", None, None, None),
+                   (None, 11, 2, lo), (None, 12, 0, None), (None, 13, 5, None)],
+                  [("a",), ("b",)]])
+    assert r._claim_steering_batch(cur, 7) == [("a",), ("b",)]
+    discovery, claim = cur.executed
+    assert "FOR UPDATE" not in discovery[0] and "unnest" in discovery[0]
+    assert discovery[1][:4] == ([], [], 7, T)
+    # domain 11: oldest pending row; 12: nothing left -> cutoff; 13: only NULL rows -> no cursor
+    assert r._cursors == {(7, 11): lo, (7, 12): T}
+    # the claim still rechecks the full gate, including the OR rescore clause
+    assert "u.url_score_updated_at < %s::timestamptz" in claim[0] and claim[1][1] == T
+
+    cur = Cursor([[]])
+    r._claim_steering_batch(cur, 7)
+    ids, los, shard, cutoff = cur.executed[0][1][:4]
+    assert sorted(zip(ids, los)) == [(11, lo), (12, T)] and (shard, cutoff) == (7, T)
+    cur = Cursor([[]])
+    r._claim_steering_batch(cur, 8)
+    assert cur.executed[0][1][:2] == ([], [])  # cursors are per shard
+
+
+def test_cursor_reset_forgets_cursors(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(service.time, "monotonic", lambda: clock[0])
+    r = ranker(rescore_before=T, rescore_cursor_reset_sec=1800)
+    r._claim_steering_batch(Cursor([[(None, 12, 0, None)]]), 7)
+    assert r._cursors == {(7, 12): T}
+    clock[0] += 1799
+    cur = Cursor([[]])
+    r._claim_steering_batch(cur, 7)
+    assert cur.executed[0][1][0] == [12]
+    clock[0] += 2
+    cur = Cursor([[]])
+    r._claim_steering_batch(cur, 7)
+    assert cur.executed[0][1][:2] == ([], [])

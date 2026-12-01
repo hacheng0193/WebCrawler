@@ -59,6 +59,15 @@ class GoldenDiscoveryRankerConfig:
     #     rows or rows scored before this instant, so each row is rescored once
     #     and then drops out. None = use rescore_ttl_days.
     rescore_before: Optional[str] = None
+    #   rescore_cursor_reset_sec: backfill only (rescore_before set). Each worker
+    #     remembers, per (shard, domain), the oldest url_score_updated_at still
+    #     pending and seeks past it, instead of re-reading the index entries the
+    #     backfill already deleted (YB keeps them as tombstones until compaction;
+    #     every batch would skip all of them again). Forgotten after this many
+    #     seconds, so rows that newly pass the gates below a cursor (aging past
+    #     min_age_days, should_crawl or url_score changes) are picked up on the
+    #     next pass. 0 = off (plain claim query).
+    rescore_cursor_reset_sec: int = 0
     #   score_change_min_dlogit: keep the stored url_score when the new score is
     #     within this many log-odds of it (only url_score_updated_at advances, so
     #     the offerer's url_score index entry is not rewritten). 0 = always write.
@@ -124,6 +133,12 @@ class GoldenDiscoveryRankerService:
         self.mgl_live = mgl_live and shadow_scorer is not None
         # scorer=None with mgl_live is MGL-only mode (legacy artifact absent, see main.load_scorers):
         # a failed MGL batch is rolled back and retried later instead of writing a legacy score.
+        self._cursors: dict[tuple[int, int], Any] = {}
+        self._cursors_since = time.monotonic()
+
+    @property
+    def seek_cursor_enabled(self) -> bool:
+        return bool(self.cfg.rescore_before) and self.cfg.rescore_cursor_reset_sec > 0
 
     @staticmethod
     def _table(shard_id: int) -> str:
@@ -172,6 +187,7 @@ class GoldenDiscoveryRankerService:
             AND {MANUAL_PRIORITY_EXCLUDED}
         """
         gate_params = [self.cfg.min_age_days]
+        base_gates, base_params = gates, list(gate_params)
         if self.cfg.rescore_before:
             gates += """ AND (u.url_score_updated_at IS NULL
                 OR u.url_score_updated_at < %s::timestamptz)"""
@@ -183,25 +199,28 @@ class GoldenDiscoveryRankerService:
         else:
             gates += " AND u.url_score_updated_at IS NULL"
 
-        cur.execute(
-            f"""
-            SELECT u.url
-            FROM domain_state d
-            CROSS JOIN LATERAL (
-                SELECT u.url, u.url_score_updated_at
-                FROM {table} u
-                WHERE u.domain_id = d.domain_id AND {gates}
-                ORDER BY u.url_score_updated_at ASC NULLS FIRST
+        if self.seek_cursor_enabled:
+            candidates = self._find_candidates_with_cursor(cur, shard_id, table, base_gates, base_params)
+        else:
+            cur.execute(
+                f"""
+                SELECT u.url
+                FROM domain_state d
+                CROSS JOIN LATERAL (
+                    SELECT u.url, u.url_score_updated_at
+                    FROM {table} u
+                    WHERE u.domain_id = d.domain_id AND {gates}
+                    ORDER BY u.url_score_updated_at ASC NULLS FIRST
+                    LIMIT %s
+                ) u
+                WHERE d.shard_id = %s AND d.domain_score > 0
+                ORDER BY d.domain_score DESC,
+                         u.url_score_updated_at ASC NULLS FIRST
                 LIMIT %s
-            ) u
-            WHERE d.shard_id = %s AND d.domain_score > 0
-            ORDER BY d.domain_score DESC,
-                     u.url_score_updated_at ASC NULLS FIRST
-            LIMIT %s
-            """,
-            tuple(gate_params + [self.cfg.batch_size, shard_id, self.cfg.batch_size]),
-        )
-        candidates = [row[0] for row in cur.fetchall()]
+                """,
+                tuple(gate_params + [self.cfg.batch_size, shard_id, self.cfg.batch_size]),
+            )
+            candidates = [row[0] for row in cur.fetchall()]
         if not candidates:
             return []
 
@@ -226,6 +245,80 @@ class GoldenDiscoveryRankerService:
             tuple(gate_params + [candidates, shard_id, self.cfg.batch_size]),
         )
         return cur.fetchall()
+
+    def _find_candidates_with_cursor(self, cur, shard_id: int, table: str, base: str,
+                                     base_params: list) -> list[str]:
+        """Backfill candidate search that seeks past already-rescored index entries.
+
+        Same candidates as the plain search, in the same order. Rows are rescored oldest
+        url_score_updated_at first, so the deleted index entries pile up at the front of each
+        domain's range in the rescore index. A bound `url_score_updated_at >= cursor` lets the
+        scan start at the first live entry. The cursor is the oldest pending row seen in the
+        last search, so every committed row below it is already rescored. A domain with nothing
+        left gets cursor = rescore_before and is skipped until the cursors are reset.
+        """
+        if time.monotonic() - self._cursors_since >= self.cfg.rescore_cursor_reset_sec:
+            self._cursors.clear()
+            self._cursors_since = time.monotonic()
+        known = [(d, lo) for (s, d), lo in self._cursors.items() if s == shard_id]
+        cutoff = self.cfg.rescore_before
+        # base = every gate except the rescore clause, which is split into a NULL branch
+        # (never-scored rows, no cursor) and a bounded range branch.
+        cur.execute(
+            f"""
+            WITH dom AS (
+                SELECT d.domain_id, d.domain_score, c.lo
+                FROM domain_state d
+                LEFT JOIN unnest(%s::bigint[], %s::timestamptz[]) AS c(domain_id, lo)
+                  ON c.domain_id = d.domain_id
+                WHERE d.shard_id = %s AND d.domain_score > 0
+                  AND (c.lo IS NULL OR c.lo < %s::timestamptz)
+            ), cand AS (
+                SELECT d.domain_id, d.domain_score, u.url, u.url_score_updated_at
+                FROM dom d
+                CROSS JOIN LATERAL (
+                    (SELECT u.url, u.url_score_updated_at
+                     FROM {table} u
+                     WHERE u.domain_id = d.domain_id AND {base}
+                       AND u.url_score_updated_at IS NULL
+                     LIMIT %s)
+                    UNION ALL
+                    (SELECT u.url, u.url_score_updated_at
+                     FROM {table} u
+                     WHERE u.domain_id = d.domain_id AND {base}
+                       AND u.url_score_updated_at >= COALESCE(d.lo, '-infinity'::timestamptz)
+                       AND u.url_score_updated_at < %s::timestamptz
+                     -- NULLS FIRST matches the rescore index; without it the planner sorts
+                     -- the whole domain range.
+                     ORDER BY u.url_score_updated_at ASC NULLS FIRST
+                     LIMIT %s)
+                    LIMIT %s
+                ) u
+            )
+            SELECT p.url, NULL::bigint, NULL::bigint, NULL::timestamptz
+            FROM (SELECT url FROM cand
+                  ORDER BY domain_score DESC, url_score_updated_at ASC NULLS FIRST
+                  LIMIT %s) p
+            UNION ALL
+            SELECT NULL, d.domain_id, COALESCE(a.n, 0), a.lo
+            FROM dom d
+            LEFT JOIN (SELECT domain_id, count(*) AS n, min(url_score_updated_at) AS lo
+                       FROM cand GROUP BY domain_id) a ON a.domain_id = d.domain_id
+            """,
+            tuple([[d for d, _ in known], [lo for _, lo in known], shard_id, cutoff]
+                  + base_params + [self.cfg.batch_size]
+                  + base_params + [cutoff, self.cfg.batch_size, self.cfg.batch_size,
+                                   self.cfg.batch_size]),
+        )
+        candidates = []
+        for url, domain_id, n, lo in cur.fetchall():
+            if url is not None:
+                candidates.append(url)
+            elif n == 0:
+                self._cursors[(shard_id, domain_id)] = cutoff
+            elif lo is not None:
+                self._cursors[(shard_id, domain_id)] = lo
+        return candidates
 
     def _score_batch(self, shard_id: int) -> int:
         started = time.monotonic()
@@ -323,7 +416,8 @@ class GoldenDiscoveryRankerService:
                 "score_writes": len(rows),
                 "score_unchanged": len(touch),
                 "duration_s": round(time.monotonic() - started, 3),
-                "query_variant": "bounded_claim_once_v2",
+                "query_variant": ("bounded_claim_cursor_v1" if self.seek_cursor_enabled
+                                  else "bounded_claim_once_v2"),
                 "model": model,
             },
         )

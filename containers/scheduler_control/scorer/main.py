@@ -207,6 +207,10 @@ def main() -> None:
             int(scorer_raw.get("statement_timeout_sec", 30)),
         ),
         rescore_before=_env_str(f"{ENV_PREFIX}_RESCORE_BEFORE", str(scorer_raw.get("rescore_before") or "")) or None,
+        rescore_cursor_reset_sec=_env_int(
+            f"{ENV_PREFIX}_RESCORE_CURSOR_RESET_SEC",
+            int(scorer_raw.get("rescore_cursor_reset_sec", 0)),
+        ),
         score_change_min_dlogit=_env_float(
             f"{ENV_PREFIX}_SCORE_CHANGE_MIN_DLOGIT",
             float(scorer_raw.get("score_change_min_dlogit", 0.0)),
@@ -217,7 +221,9 @@ def main() -> None:
         extra={"event": f"{SERVICE_NAME}.rescore_gate", "worker_id": worker_id,
                "mode": ("before" if cfg.rescore_before else "ttl" if cfg.rescore_ttl_days > 0 else "unscored_only"),
                "rescore_before": cfg.rescore_before, "rescore_ttl_days": cfg.rescore_ttl_days,
-               "min_age_days": cfg.min_age_days, "score_change_min_dlogit": cfg.score_change_min_dlogit},
+               "min_age_days": cfg.min_age_days, "score_change_min_dlogit": cfg.score_change_min_dlogit,
+               "seek_cursor": bool(cfg.rescore_before) and cfg.rescore_cursor_reset_sec > 0,
+               "rescore_cursor_reset_sec": cfg.rescore_cursor_reset_sec},
     )
 
     svc = GoldenDiscoveryRankerService(cfg=cfg, Session=Session, scorer=scorer,

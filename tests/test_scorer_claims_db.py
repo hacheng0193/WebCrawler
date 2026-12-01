@@ -343,6 +343,56 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         finally:
             engine.dispose()
 
+    def candidates(self, svc):
+        conn=self.connection()
+        try:
+            with conn.cursor() as cur:
+                return [r[0] for r in svc._claim_steering_batch(cur,0)]
+        finally:
+            conn.rollback()
+
+    def mark_done(self, urls):
+        with self.admin.cursor() as cur:
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NOW() WHERE url=ANY(%s)",(urls,))
+
+    def test_seek_cursor_matches_plain_claim_through_a_whole_backfill(self):
+        cutoff=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+        self.reset(domains=4,per_domain=12)
+        with self.admin.cursor() as cur:
+            # never-scored rows, rows already past the cutoff, and a manual-priority row
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL WHERE url=ANY(%s)",
+                        ([self.url(1,5),self.url(3,0),self.url(4,11)],))
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NOW() WHERE url=ANY(%s)",
+                        ([self.url(2,0),self.url(2,7)],))
+            cur.execute("UPDATE url_state_current_000 SET url_score=3.0 WHERE url=%s",(self.url(1,1),))
+        plain=self.ranker(5,rescore_before=cutoff)
+        seek=self.ranker(5,rescore_before=cutoff,rescore_cursor_reset_sec=3600)
+        self.assertTrue(seek.seek_cursor_enabled)
+        rounds=0
+        while True:
+            want=self.candidates(plain)
+            self.assertEqual(self.candidates(seek),want)
+            if not want:
+                break
+            self.mark_done(want);rounds+=1
+        self.assertEqual(rounds,9)  # 48 rows - 2 already done - 1 manual = 45 = 9 batches of 5
+        self.assertEqual(sorted(v for k,v in seek._cursors.items()),[cutoff]*4)
+
+    def test_seek_cursor_picks_up_rows_that_age_in_below_it_after_reset(self):
+        cutoff=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+        with self.admin.cursor() as cur:
+            cur.execute("UPDATE url_state_current_000 SET first_seen=NOW() WHERE url=%s",(self.url(1,0),))
+        seek=self.ranker(3,rescore_before=cutoff,rescore_cursor_reset_sec=3600)
+        first=self.candidates(seek)
+        self.assertEqual(first,[self.url(1,i) for i in (1,2,3)])
+        self.mark_done(first)
+        with self.admin.cursor() as cur:  # url(1,0) now ages past min_age_days, below the cursor
+            cur.execute("UPDATE url_state_current_000 SET first_seen=NOW()-INTERVAL '20 days' WHERE url=%s",(self.url(1,0),))
+        self.assertEqual(self.candidates(seek),[self.url(1,i) for i in (4,5,6)])
+        self.assertEqual(self.candidates(self.ranker(3,rescore_before=cutoff))[0],self.url(1,0))
+        with patch("containers.scheduler_control.scorer.service.time.monotonic",return_value=time.monotonic()+3601):
+            self.assertEqual(self.candidates(seek),[self.url(1,i) for i in (0,4,5)])
+
     @unittest.skipUnless(os.environ.get("RANKER_CLAIM_TEST_LARGE"),"set RANKER_CLAIM_TEST_LARGE for 1000-row lock comparison")
     def test_thousand_row_lock_comparison(self):
         self.reset(domains=8,per_domain=2000)
