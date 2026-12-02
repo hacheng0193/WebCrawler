@@ -155,8 +155,6 @@ class ZeroSweepDatabaseTest(unittest.TestCase):
             with self.admin.cursor() as cur:
                 cur.execute("SELECT url FROM url_state_current_000 WHERE url_score = .9")
                 self.assertEqual({r[0] for r in cur.fetchall()}, self.expected)
-                cur.execute("SELECT count(*) FROM url_state_current_000 WHERE domain_id = 1 AND url_score = .9")
-                self.assertEqual(cur.fetchone()[0], 0)
             # Marked chunks are skipped; with markers removed nothing is left to score.
             self.assertEqual(svc.run_once()["scored_urls"], 0)
             for f in os.listdir(self.state):
@@ -164,3 +162,67 @@ class ZeroSweepDatabaseTest(unittest.TestCase):
             self.assertEqual(svc.run_once()["scored_urls"], 0)
         finally:
             engine.dispose()
+
+
+@unittest.skipUnless(os.environ.get("RANKER_CLAIM_TEST_DSN"), "set RANKER_CLAIM_TEST_DSN")
+class ZeroSweepRecentWindowDatabaseTest(ZeroSweepDatabaseTest):
+    """zero_sweep_recent_before = T2: also rows first seen in [T, T2) scored before T2, any domain."""
+
+    def setUp(self):
+        super().setUp()
+        self.t2 = (NOW - timedelta(hours=2)).isoformat()
+        t_plus = NOW - timedelta(hours=20)          # between T (now-1d) and T2 (now-2h)
+        late = NOW - timedelta(hours=1)             # after T2
+        rows = []
+        for d in (1, 2, 3):
+            for i in range(10):
+                rows.append((f"https://zs.invalid/new{d}/{i:03d}", d, True, t_plus, .2, t_plus, i, 0, f"n{d}{i}"))
+        with self.admin.cursor() as cur:
+            execute_values(cur, "INSERT INTO url_state_current_000 VALUES %s", rows)
+            # rescored with MGL after T2 -> skip
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=%s WHERE url=%s", (late, "https://zs.invalid/new1/000"))
+            # first seen after T2 -> skip
+            cur.execute("UPDATE url_state_current_000 SET first_seen=%s WHERE url=%s", (late, "https://zs.invalid/new1/001"))
+            # manual priority / not crawlable -> skip
+            cur.execute("UPDATE url_state_current_000 SET url_score=3.0 WHERE url=%s", ("https://zs.invalid/new1/002",))
+            cur.execute("UPDATE url_state_current_000 SET should_crawl=FALSE WHERE url=%s", ("https://zs.invalid/new2/000",))
+            # first seen before T, scored after T (what the steering backfill writes) -> skip
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=%s WHERE url=%s", (t_plus, "https://zs.invalid/1/000"))
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=%s WHERE url=%s", (t_plus, "https://zs.invalid/2/039"))
+            # never scored, first seen in the window -> claim
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL WHERE url=%s", ("https://zs.invalid/new1/003",))
+        self.expected = (self.expected - {"https://zs.invalid/2/039"}) | {
+            f"https://zs.invalid/new{d}/{i:03d}" for d in (1, 2, 3) for i in range(10)
+        } - {"https://zs.invalid/new1/000", "https://zs.invalid/new1/001", "https://zs.invalid/new1/002",
+             "https://zs.invalid/new2/000"}
+        # Prod runs with min_age_days 0. url(3,0) (first seen after T2, unregistered domain,
+        # score older than T) then passes the age gate and is claimed by the score-0 branch.
+        self.expected |= {"https://zs.invalid/3/000"}
+
+    def svc(self, batch=1000, **kw):
+        kw.setdefault("zero_sweep_recent_before", self.t2)
+        kw.setdefault("min_age_days", 0)
+        return super().svc(batch, **kw)
+
+    def test_disjoint_from_the_steering_backfill(self):
+        # The steering backfill (rescore_before = T) only takes rows scored before T.
+        c = self.conn()
+        with c.cursor() as cur:
+            steering = {r[0] for r in GoldenDiscoveryRankerService(GoldenDiscoveryRankerConfig(
+                total_shards=1, num_workers=1, worker_id=0, batch_size=1000, scan_interval_sec=60,
+                max_batches_per_shard=1, domain_priority_steering_enabled=True, rescore_ttl_days=5,
+                min_age_days=0, rescore_before=T), Session=None, scorer=None)._claim_steering_batch(cur, 0)}
+        c.rollback()
+        self.assertEqual(steering, {f"https://zs.invalid/1/{i:03d}" for i in range(1, 40)} | {"https://zs.invalid/new1/003"})
+        # Only the never-scored window row may be claimed by both; the claim's SKIP LOCKED and
+        # recheck keep it from being scored twice.
+        self.assertEqual(steering & set(self.claim(0, 65536)), {"https://zs.invalid/new1/003"})
+
+    def test_without_window_the_new_rows_are_not_claimed(self):
+        # Their scores were written after T, so only the window branch reaches them.
+        c = self.conn()
+        with c.cursor() as cur:
+            got = {r[0] for r in self.svc(zero_sweep_recent_before=None)._claim_zero_sweep(cur, 0, 0, 65536)}
+        c.rollback()
+        self.assertFalse({u for u in got if "/new" in u})
+        self.assertNotIn("https://zs.invalid/2/039", got)

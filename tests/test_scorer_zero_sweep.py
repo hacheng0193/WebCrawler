@@ -196,3 +196,41 @@ def test_score_batch_logs_zero_sweep_variant(tmp_path, monkeypatch, caplog):
     assert writes == [[("a", 0.9)]]
     rec = [r for r in caplog.records if getattr(r, "event", "") == "golden_discovery_ranker_v1.score_batch"][0]
     assert rec.query_variant == "zero_sweep_v1" and rec.model == "mgl"
+
+
+# --- zero_sweep_recent_before: rows first seen after T still holding a pre-MGL score ----------
+
+T2 = "2026-12-02T07:25:00+00:00"
+
+
+def test_recent_window_adds_an_any_domain_branch(tmp_path):
+    svc = sweeper(tmp_path, zero_sweep_recent_before=T2)
+    cur = Cursor([[("a",)], []])
+    svc._claim_zero_sweep(cur, 7, 32, 48)
+    (find, fp), (claim, cp) = cur.executed
+    for q in (find, claim):
+        assert "u.first_seen >= %s::timestamptz AND u.first_seen < %s::timestamptz" in q
+        assert "u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)" in q
+        # domain_score = 0 only constrains the old-score branch, not the recent window
+        assert "AND COALESCE(d.domain_score, 0) = 0)\n             OR (" in q
+        assert "u.should_crawl = TRUE" in q and "url_score <= 1.0" in q
+    assert fp == (32, 48, 0, T, T, T2, T2, 3)
+    assert cp == (0, T, T, T2, T2, ["a"], 3)
+
+
+def test_recent_window_unset_keeps_the_original_gate(tmp_path):
+    cur = Cursor([[("a",)], []])
+    sweeper(tmp_path)._claim_zero_sweep(cur, 7, 32, 48)
+    for q, _ in cur.executed:
+        assert "u.first_seen >= %s" not in q and " OR (" not in q
+    assert cur.executed[0][1] == (32, 48, 0, T, 3)
+
+
+@pytest.mark.parametrize("t2", [T, "2026-11-30T00:00:00+00:00"])
+def test_recent_window_must_end_after_the_cutoff(tmp_path, t2):
+    with pytest.raises(ValueError, match="recent_before must be later"):
+        sweeper(tmp_path, zero_sweep_recent_before=t2)
+
+
+def test_recent_window_accepts_z_suffix(tmp_path):
+    sweeper(tmp_path, zero_sweep_recent_before="2026-12-02T07:25:00Z")

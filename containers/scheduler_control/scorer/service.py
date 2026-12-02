@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import numpy as np
@@ -94,6 +95,16 @@ class GoldenDiscoveryRankerConfig:
     zero_sweep_first_worker_id: int = 0
     zero_sweep_workers: int = 1
     zero_sweep_state_dir: str = ""
+    #   zero_sweep_recent_before: optional ISO timestamp T2 > rescore_before (T). The sweep then
+    #     also claims rows of ANY domain first seen in [T, T2) whose score was written before T2,
+    #     i.e. new links scored by the pre-MGL inline model after the backfill cutoff. Rows first
+    #     seen before T are left to the steering backfill (their scores written after T are MGL).
+    zero_sweep_recent_before: Optional[str] = None
+
+
+def _parse_ts(value: str) -> datetime:
+    ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
 def _ranks(x: np.ndarray) -> np.ndarray:
@@ -146,6 +157,9 @@ class GoldenDiscoveryRankerService:
                 raise ValueError("zero_sweep_enabled needs rescore_before (backfill only)")
             if not cfg.zero_sweep_state_dir:
                 raise ValueError("zero_sweep_enabled needs zero_sweep_state_dir")
+            if cfg.zero_sweep_recent_before and not (
+                    _parse_ts(cfg.zero_sweep_recent_before) > _parse_ts(cfg.rescore_before)):
+                raise ValueError("zero_sweep_recent_before must be later than rescore_before")
             w, c = cfg.zero_sweep_hash_width, cfg.zero_sweep_chunk_width
             if w <= 0 or c <= 0 or c % w or YB_HASH_SPACE % c:
                 raise ValueError("zero_sweep widths must be positive, chunk a multiple of hash width, "
@@ -355,14 +369,29 @@ class GoldenDiscoveryRankerService:
                 self._cursors[(shard_id, domain_id)] = lo
         return candidates
 
-    def _zero_sweep_gates(self) -> str:
-        return f"""
+    def _zero_sweep_gates(self) -> tuple[str, list]:
+        """(SQL gates, params) of the zero sweep; `u` = url table, `d` = LEFT JOINed domain_state."""
+        base = f"""
+            u.should_crawl = TRUE
+            AND u.first_seen < NOW() - make_interval(days => %s)
+            AND {MANUAL_PRIORITY_EXCLUDED}
+        """
+        zero = """(u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)
+            AND COALESCE(d.domain_score, 0) = 0"""
+        params = [self.cfg.min_age_days, self.cfg.rescore_before]
+        if not self.cfg.zero_sweep_recent_before:
+            return f"""
             u.should_crawl = TRUE
             AND u.first_seen < NOW() - make_interval(days => %s)
             AND {MANUAL_PRIORITY_EXCLUDED}
             AND (u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)
             AND COALESCE(d.domain_score, 0) = 0
-        """
+        """, params
+        recent = """u.first_seen >= %s::timestamptz AND u.first_seen < %s::timestamptz
+                AND (u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)"""
+        t2 = self.cfg.zero_sweep_recent_before
+        return (f"{base} AND (({zero})\n             OR ({recent}))\n",
+                params + [self.cfg.rescore_before, t2, t2])
 
     def _claim_zero_sweep(self, cur, shard_id: int, lo: int, hi: int) -> list:
         """Claim pending rows of domain_score = 0 domains in one hash slice [lo, hi) of a shard.
@@ -372,8 +401,7 @@ class GoldenDiscoveryRankerService:
         the found rows, as the steering claim does.
         """
         table = self._table(shard_id)
-        gates = self._zero_sweep_gates()
-        gate_params = [self.cfg.min_age_days, self.cfg.rescore_before]
+        gates, gate_params = self._zero_sweep_gates()
         cur.execute(
             f"""
             SELECT u.url
