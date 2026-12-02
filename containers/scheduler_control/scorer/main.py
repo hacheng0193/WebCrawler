@@ -215,6 +215,26 @@ def main() -> None:
             f"{ENV_PREFIX}_SCORE_CHANGE_MIN_DLOGIT",
             float(scorer_raw.get("score_change_min_dlogit", 0.0)),
         ),
+        zero_sweep_enabled=_env_bool(f"{ENV_PREFIX}_ZERO_SWEEP_ENABLED",
+                                     bool(scorer_raw.get("zero_sweep_enabled", False))),
+        zero_sweep_hash_width=_env_int(f"{ENV_PREFIX}_ZERO_SWEEP_HASH_WIDTH",
+                                       int(scorer_raw.get("zero_sweep_hash_width", 16))),
+        zero_sweep_chunk_width=_env_int(f"{ENV_PREFIX}_ZERO_SWEEP_CHUNK_WIDTH",
+                                        int(scorer_raw.get("zero_sweep_chunk_width", 64))),
+        zero_sweep_first_worker_id=_env_int(f"{ENV_PREFIX}_ZERO_SWEEP_FIRST_WORKER_ID",
+                                            int(scorer_raw.get("zero_sweep_first_worker_id", 0))),
+        zero_sweep_workers=_env_int(f"{ENV_PREFIX}_ZERO_SWEEP_WORKERS",
+                                    int(scorer_raw.get("zero_sweep_workers", 1))),
+        zero_sweep_state_dir=_env_str(f"{ENV_PREFIX}_ZERO_SWEEP_STATE_DIR",
+                                      str(scorer_raw.get("zero_sweep_state_dir") or "")),
+    )
+    zs = "enabled" if cfg.zero_sweep_enabled else "disabled"
+    logger.info(
+        f"{SERVICE_NAME}.zero_sweep.{zs}",
+        extra={"event": f"{SERVICE_NAME}.zero_sweep.{zs}", "worker_id": worker_id,
+               "sweep_index": worker_id - cfg.zero_sweep_first_worker_id,
+               "sweep_workers": cfg.zero_sweep_workers, "hash_width": cfg.zero_sweep_hash_width,
+               "chunk_width": cfg.zero_sweep_chunk_width, "state_dir": cfg.zero_sweep_state_dir},
     )
     logger.info(
         f"{SERVICE_NAME}.rescore_gate",

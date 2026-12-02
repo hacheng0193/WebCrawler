@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -26,6 +28,7 @@ class MglScoringUnavailable(Exception):
 # ranker must not overwrite. Both inject scripts stamp url_score_updated_at, so
 # without this the steering TTL refresh would rescore them after a few days.
 MANUAL_PRIORITY_EXCLUDED = "(url_score IS NULL OR url_score <= 1.0)"
+YB_HASH_SPACE = 65536  # yb_hash_code() range is [0, 65535]
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,23 @@ class GoldenDiscoveryRankerConfig:
     score_change_min_dlogit: float = 0.0
     # Per SQL statement, local to the scoring transaction.
     statement_timeout_sec: int = 30
+    #   zero_sweep_enabled: backfill only (needs rescore_before). Rescore rows of
+    #     domains with domain_score = 0 (or no domain_state row) instead of the
+    #     steering pool. There are ~10^8 such domains, so the per-domain claim
+    #     cannot reach them: the sweep walks each shard's primary key in
+    #     yb_hash_code(url) slices of zero_sweep_hash_width values. The hash space
+    #     is cut into chunks of zero_sweep_chunk_width; chunk c belongs to sweep
+    #     worker c % zero_sweep_workers (sweep index = worker_id -
+    #     zero_sweep_first_worker_id) and covers all shards. A chunk finished
+    #     without timeouts or errors leaves <zero_sweep_state_dir>/chunk_NNNN.done,
+    #     so restarts and a changed worker count skip finished chunks. Off by
+    #     default; YugabyteDB only (yb_hash_code).
+    zero_sweep_enabled: bool = False
+    zero_sweep_hash_width: int = 16
+    zero_sweep_chunk_width: int = 64
+    zero_sweep_first_worker_id: int = 0
+    zero_sweep_workers: int = 1
+    zero_sweep_state_dir: str = ""
 
 
 def _ranks(x: np.ndarray) -> np.ndarray:
@@ -121,6 +141,20 @@ class GoldenDiscoveryRankerService:
     ):
         if cfg.statement_timeout_sec <= 0:
             raise ValueError("statement_timeout_sec must be positive")
+        if cfg.zero_sweep_enabled:
+            if not cfg.rescore_before:
+                raise ValueError("zero_sweep_enabled needs rescore_before (backfill only)")
+            if not cfg.zero_sweep_state_dir:
+                raise ValueError("zero_sweep_enabled needs zero_sweep_state_dir")
+            w, c = cfg.zero_sweep_hash_width, cfg.zero_sweep_chunk_width
+            if w <= 0 or c <= 0 or c % w or YB_HASH_SPACE % c:
+                raise ValueError("zero_sweep widths must be positive, chunk a multiple of hash width, "
+                                 f"and divide {YB_HASH_SPACE}")
+            idx = cfg.worker_id - cfg.zero_sweep_first_worker_id
+            if not (0 <= idx < cfg.zero_sweep_workers):
+                raise ValueError(f"worker_id {cfg.worker_id} outside zero_sweep workers "
+                                 f"[{cfg.zero_sweep_first_worker_id}, "
+                                 f"{cfg.zero_sweep_first_worker_id + cfg.zero_sweep_workers - 1}]")
         self.cfg = cfg
         self.Session = Session
         self.scorer = scorer
@@ -134,6 +168,7 @@ class GoldenDiscoveryRankerService:
         # scorer=None with mgl_live is MGL-only mode (legacy artifact absent, see main.load_scorers):
         # a failed MGL batch is rolled back and retried later instead of writing a legacy score.
         self._cursors: dict[tuple[int, int], Any] = {}
+        self._zero_sweep_short = False
         self._cursors_since = time.monotonic()
 
     @property
@@ -320,7 +355,143 @@ class GoldenDiscoveryRankerService:
                 self._cursors[(shard_id, domain_id)] = lo
         return candidates
 
-    def _score_batch(self, shard_id: int) -> int:
+    def _zero_sweep_gates(self) -> str:
+        return f"""
+            u.should_crawl = TRUE
+            AND u.first_seen < NOW() - make_interval(days => %s)
+            AND {MANUAL_PRIORITY_EXCLUDED}
+            AND (u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)
+            AND COALESCE(d.domain_score, 0) = 0
+        """
+
+    def _claim_zero_sweep(self, cur, shard_id: int, lo: int, hi: int) -> list:
+        """Claim pending rows of domain_score = 0 domains in one hash slice [lo, hi) of a shard.
+
+        The search is a primary-key range scan bounded by yb_hash_code(url) and takes no
+        locks; the claim rechecks every gate (including the domain score) and locks only
+        the found rows, as the steering claim does.
+        """
+        table = self._table(shard_id)
+        gates = self._zero_sweep_gates()
+        gate_params = [self.cfg.min_age_days, self.cfg.rescore_before]
+        cur.execute(
+            f"""
+            SELECT u.url
+            FROM {table} u
+            LEFT JOIN domain_state d ON d.domain_id = u.domain_id
+            WHERE yb_hash_code(u.url) >= %s AND yb_hash_code(u.url) < %s
+              AND {gates}
+            LIMIT %s
+            """,
+            tuple([lo, hi] + gate_params + [self.cfg.batch_size]),
+        )
+        candidates = [row[0] for row in cur.fetchall()]
+        if not candidates:
+            return []
+        cur.execute(
+            f"""
+            SELECT u.url, u.inlink_count_approx, u.inlink_count_external, u.anchor_text,
+                   u.discovery_source_type, u.discovered_from,
+                   u.url_score, u.url_score_updated_at IS NOT NULL
+            FROM {table} u
+            LEFT JOIN domain_state d ON d.domain_id = u.domain_id
+            WHERE {gates}
+              AND u.url = ANY(%s::text[])
+            LIMIT %s
+            FOR UPDATE OF u SKIP LOCKED
+            """,
+            tuple(gate_params + [candidates, self.cfg.batch_size]),
+        )
+        fetched = cur.fetchall()
+        # Locked or changed candidates are skipped; the chunk must then be swept again.
+        self._zero_sweep_short = len(fetched) < len(candidates)
+        return fetched
+
+    def _zero_sweep_chunks(self) -> list[int]:
+        """Chunks owned by this sweep worker, in hash order."""
+        n_chunks = YB_HASH_SPACE // self.cfg.zero_sweep_chunk_width
+        idx = self.cfg.worker_id - self.cfg.zero_sweep_first_worker_id
+        return [c for c in range(n_chunks) if c % self.cfg.zero_sweep_workers == idx]
+
+    def _zero_sweep_marker(self, chunk: int) -> str:
+        return os.path.join(self.cfg.zero_sweep_state_dir, f"chunk_{chunk:04d}.done")
+
+    def _zero_sweep_mark_done(self, chunk: int, info: dict) -> None:
+        path = self._zero_sweep_marker(chunk)
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(info, f)
+        os.replace(tmp, path)
+
+    def _run_zero_sweep_chunk(self, chunk: int) -> tuple[dict[str, int], bool]:
+        """Sweep one chunk over all shards. Returns (totals, clean); clean = no timeout/error."""
+        totals = {"scored_urls": 0, "scored_batches": 0}
+        clean = True
+        w = self.cfg.zero_sweep_hash_width
+        start = chunk * self.cfg.zero_sweep_chunk_width
+        for shard_id in range(self.cfg.total_shards):
+            for lo in range(start, start + self.cfg.zero_sweep_chunk_width, w):
+                while True:
+                    self._zero_sweep_short = False
+                    try:
+                        count = self._score_batch(shard_id, (lo, lo + w))
+                    except QueryCanceled:
+                        logger.warning(
+                            "golden_discovery_ranker_v1.statement_timeout",
+                            extra={"event": "golden_discovery_ranker_v1.statement_timeout",
+                                   "worker_id": self.cfg.worker_id, "shard_id": shard_id,
+                                   "hash_lo": lo, "statement_timeout_sec": self.cfg.statement_timeout_sec},
+                        )
+                        clean = False
+                        break
+                    except MglScoringUnavailable:
+                        clean = False
+                        break
+                    if self._zero_sweep_short:
+                        clean = False
+                    if count:
+                        totals["scored_batches"] += 1
+                        totals["scored_urls"] += count
+                    # A full batch may leave more pending rows in this slice.
+                    if count < self.cfg.batch_size:
+                        break
+        return totals, clean
+
+    def _run_zero_sweep_once(self) -> dict[str, int]:
+        totals = {"scored_urls": 0, "scored_batches": 0, "chunks_done": 0, "chunks_left": 0}
+        for chunk in self._zero_sweep_chunks():
+            if os.path.exists(self._zero_sweep_marker(chunk)):
+                continue
+            started = time.monotonic()
+            try:
+                got, clean = self._run_zero_sweep_chunk(chunk)
+            except Exception as e:  # leave the chunk unmarked; the next pass retries it
+                logger.error(
+                    "golden_discovery_ranker_v1.error",
+                    extra={"event": "golden_discovery_ranker_v1.error", "worker_id": self.cfg.worker_id,
+                           "chunk": chunk, "error": str(e)},
+                )
+                totals["chunks_left"] += 1
+                continue
+            totals["scored_urls"] += got["scored_urls"]
+            totals["scored_batches"] += got["scored_batches"]
+            info = {"chunk": chunk, "worker_id": self.cfg.worker_id, "clean": clean,
+                    "scored_urls": got["scored_urls"], "duration_s": round(time.monotonic() - started, 1)}
+            if clean:
+                self._zero_sweep_mark_done(chunk, {**info, "finished_at": time.time()})
+                totals["chunks_done"] += 1
+            else:
+                totals["chunks_left"] += 1
+            logger.info("golden_discovery_ranker_v1.zero_sweep_chunk",
+                        extra={"event": "golden_discovery_ranker_v1.zero_sweep_chunk", **info})
+        logger.info(
+            "golden_discovery_ranker_v1.run_once",
+            extra={"event": "golden_discovery_ranker_v1.run_once", "worker_id": self.cfg.worker_id,
+                   "mode": "zero_sweep", **totals},
+        )
+        return totals
+
+    def _score_batch(self, shard_id: int, hash_range: Optional[tuple[int, int]] = None) -> int:
         started = time.monotonic()
         table = self._table(shard_id)
 
@@ -330,7 +501,9 @@ class GoldenDiscoveryRankerService:
                     "SELECT set_config('statement_timeout', %s, true)",
                     (f"{self.cfg.statement_timeout_sec}s",),
                 )
-                if self.cfg.domain_priority_steering_enabled:
+                if hash_range is not None:
+                    fetched = self._claim_zero_sweep(cur, shard_id, *hash_range)
+                elif self.cfg.domain_priority_steering_enabled:
                     fetched = self._claim_steering_batch(cur, shard_id)
                 else:
                     cur.execute(
@@ -416,7 +589,8 @@ class GoldenDiscoveryRankerService:
                 "score_writes": len(rows),
                 "score_unchanged": len(touch),
                 "duration_s": round(time.monotonic() - started, 3),
-                "query_variant": ("bounded_claim_cursor_v1" if self.seek_cursor_enabled
+                "query_variant": ("zero_sweep_v1" if hash_range is not None
+                                  else "bounded_claim_cursor_v1" if self.seek_cursor_enabled
                                   else "bounded_claim_once_v2"),
                 "model": model,
             },
@@ -499,6 +673,8 @@ class GoldenDiscoveryRankerService:
         )
 
     def run_once(self) -> dict[str, int]:
+        if self.cfg.zero_sweep_enabled:
+            return self._run_zero_sweep_once()
         totals = {"scored_urls": 0, "scored_batches": 0}
 
         for shard_id in self._shard_ids():
