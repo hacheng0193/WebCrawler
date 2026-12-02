@@ -78,27 +78,28 @@ class GoldenDiscoveryRankerConfig:
     score_change_min_dlogit: float = 0.0
     # Per SQL statement, local to the scoring transaction.
     statement_timeout_sec: int = 30
-    #   zero_sweep_enabled: backfill only (needs rescore_before). Rescore rows of
-    #     domains with domain_score = 0 (or no domain_state row) instead of the
-    #     steering pool. There are ~10^8 such domains, so the per-domain claim
-    #     cannot reach them: the sweep walks each shard's primary key in
-    #     yb_hash_code(url) slices of zero_sweep_hash_width values. The hash space
-    #     is cut into chunks of zero_sweep_chunk_width; chunk c belongs to sweep
-    #     worker c % zero_sweep_workers (sweep index = worker_id -
-    #     zero_sweep_first_worker_id) and covers all shards. A chunk finished
-    #     without timeouts or errors leaves <zero_sweep_state_dir>/chunk_NNNN.done,
-    #     so restarts and a changed worker count skip finished chunks. Off by
-    #     default; YugabyteDB only (yb_hash_code).
+    #   zero_sweep_*: backfill-only hash sweep (needs rescore_before = T). The name predates the
+    #     post-cutoff window; with zero_sweep_recent_before set the sweep covers two scopes:
+    #       1. domains with domain_score = 0 (or no domain_state row): rows scored before T.
+    #          There are ~10^8 such domains, out of reach of the per-domain steering claim.
+    #       2. ANY domain (domain_score > 0 included): rows first seen in [T, T2) whose score
+    #          was written before T2 (zero_sweep_recent_before = T2).
+    #     Rows first seen before T in domain_score > 0 domains stay with the steering backfill.
+    #     The sweep walks each shard's primary key in yb_hash_code(url) slices of
+    #     zero_sweep_hash_width values. The hash space is cut into chunks of
+    #     zero_sweep_chunk_width; chunk c belongs to sweep worker c % zero_sweep_workers (sweep
+    #     index = worker_id - zero_sweep_first_worker_id) and covers all shards. A chunk finished
+    #     without timeouts, errors or skipped candidates leaves
+    #     <zero_sweep_state_dir>/chunk_NNNN.done, so restarts and a changed worker count skip
+    #     finished chunks (markers do not record T2: clear them when the scopes change).
+    #     Off by default; YugabyteDB only (yb_hash_code).
     zero_sweep_enabled: bool = False
     zero_sweep_hash_width: int = 16
     zero_sweep_chunk_width: int = 64
     zero_sweep_first_worker_id: int = 0
     zero_sweep_workers: int = 1
     zero_sweep_state_dir: str = ""
-    #   zero_sweep_recent_before: optional ISO timestamp T2 > rescore_before (T). The sweep then
-    #     also claims rows of ANY domain first seen in [T, T2) whose score was written before T2,
-    #     i.e. new links scored by the pre-MGL inline model after the backfill cutoff. Rows first
-    #     seen before T are left to the steering backfill (their scores written after T are MGL).
+    #   zero_sweep_recent_before: optional ISO timestamp T2 > T that turns on scope 2 above.
     zero_sweep_recent_before: Optional[str] = None
 
 
@@ -394,7 +395,8 @@ class GoldenDiscoveryRankerService:
                 params + [self.cfg.rescore_before, t2, t2])
 
     def _claim_zero_sweep(self, cur, shard_id: int, lo: int, hi: int) -> list:
-        """Claim pending rows of domain_score = 0 domains in one hash slice [lo, hi) of a shard.
+        """Claim the sweep's pending rows (both scopes, see GoldenDiscoveryRankerConfig) in one
+        hash slice [lo, hi) of a shard.
 
         The search is a primary-key range scan bounded by yb_hash_code(url) and takes no
         locks; the claim rechecks every gate (including the domain score) and locks only
