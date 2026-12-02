@@ -101,6 +101,10 @@ class GoldenDiscoveryRankerConfig:
     zero_sweep_state_dir: str = ""
     #   zero_sweep_recent_before: optional ISO timestamp T2 > T that turns on scope 2 above.
     zero_sweep_recent_before: Optional[str] = None
+    #   zero_sweep_shards: optional shard ids the sweep visits (default: all total_shards). Lets a
+    #     separate container with its own zero_sweep_state_dir clear one hot shard ahead of the
+    #     full sweep; its chunk markers then cover only these shards.
+    zero_sweep_shards: Optional[tuple[int, ...]] = None
 
 
 def _parse_ts(value: str) -> datetime:
@@ -165,6 +169,10 @@ class GoldenDiscoveryRankerService:
             if w <= 0 or c <= 0 or c % w or YB_HASH_SPACE % c:
                 raise ValueError("zero_sweep widths must be positive, chunk a multiple of hash width, "
                                  f"and divide {YB_HASH_SPACE}")
+            if cfg.zero_sweep_shards is not None and (
+                    not cfg.zero_sweep_shards
+                    or any(not 0 <= sh < cfg.total_shards for sh in cfg.zero_sweep_shards)):
+                raise ValueError(f"zero_sweep_shards must be non-empty ids in [0, {cfg.total_shards})")
             idx = cfg.worker_id - cfg.zero_sweep_first_worker_id
             if not (0 <= idx < cfg.zero_sweep_workers):
                 raise ValueError(f"worker_id {cfg.worker_id} outside zero_sweep workers "
@@ -459,7 +467,8 @@ class GoldenDiscoveryRankerService:
         clean = True
         w = self.cfg.zero_sweep_hash_width
         start = chunk * self.cfg.zero_sweep_chunk_width
-        for shard_id in range(self.cfg.total_shards):
+        shards = self.cfg.zero_sweep_shards or range(self.cfg.total_shards)
+        for shard_id in shards:
             for lo in range(start, start + self.cfg.zero_sweep_chunk_width, w):
                 while True:
                     self._zero_sweep_short = False

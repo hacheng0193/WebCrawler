@@ -41,6 +41,14 @@ def _env_float(name: str, default: float) -> float:
     return float(value) if value not in (None, "") else default
 
 
+def _parse_shards(value: str):
+    """'117' / '117,121' / '[117, 121]' -> (117, 121); '' -> None (all shards)."""
+    value = value.strip().strip("[]")
+    if not value:
+        return None
+    return tuple(int(x) for x in value.split(",") if x.strip())
+
+
 def _env_str(name: str, default: str) -> str:
     value = os.environ.get(name)
     return value if value not in (None, "") else default
@@ -229,6 +237,8 @@ def main() -> None:
                                       str(scorer_raw.get("zero_sweep_state_dir") or "")),
         zero_sweep_recent_before=_env_str(f"{ENV_PREFIX}_ZERO_SWEEP_RECENT_BEFORE",
                                           str(scorer_raw.get("zero_sweep_recent_before") or "")) or None,
+        zero_sweep_shards=_parse_shards(_env_str(f"{ENV_PREFIX}_ZERO_SWEEP_SHARDS",
+                                                 str(scorer_raw.get("zero_sweep_shards") or ""))),
     )
     zs = "enabled" if cfg.zero_sweep_enabled else "disabled"
     logger.info(
@@ -237,7 +247,8 @@ def main() -> None:
                "sweep_index": worker_id - cfg.zero_sweep_first_worker_id,
                "sweep_workers": cfg.zero_sweep_workers, "hash_width": cfg.zero_sweep_hash_width,
                "chunk_width": cfg.zero_sweep_chunk_width, "state_dir": cfg.zero_sweep_state_dir,
-               "recent_before": cfg.zero_sweep_recent_before},
+               "recent_before": cfg.zero_sweep_recent_before,
+               "shards": list(cfg.zero_sweep_shards) if cfg.zero_sweep_shards else "all"},
     )
     logger.info(
         f"{SERVICE_NAME}.rescore_gate",

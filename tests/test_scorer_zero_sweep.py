@@ -234,3 +234,31 @@ def test_recent_window_must_end_after_the_cutoff(tmp_path, t2):
 
 def test_recent_window_accepts_z_suffix(tmp_path):
     sweeper(tmp_path, zero_sweep_recent_before="2026-12-02T07:25:00Z")
+
+
+def test_shard_filter_limits_the_chunk_to_those_shards(tmp_path, monkeypatch):
+    svc = sweeper(tmp_path, workers=1024, total_shards=4, zero_sweep_shards=(2,))
+    calls = _fake_batches(svc, monkeypatch, {})
+    totals = svc.run_once()
+    assert calls == [(2, (lo, lo + 16)) for lo in (0, 16, 32, 48)]
+    assert totals["chunks_done"] == 1
+
+
+def test_shard_filter_unset_visits_every_shard(tmp_path, monkeypatch):
+    svc = sweeper(tmp_path, workers=1024, total_shards=3)
+    calls = _fake_batches(svc, monkeypatch, {})
+    svc.run_once()
+    assert sorted({s for s, _ in calls}) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("shards", [(), (5,), (-1,)])
+def test_shard_filter_rejects_empty_or_out_of_range(tmp_path, shards):
+    with pytest.raises(ValueError, match="zero_sweep_shards"):
+        sweeper(tmp_path, total_shards=4, zero_sweep_shards=shards)
+
+
+@pytest.mark.parametrize("raw,want", [("", None), ("117", (117,)), ("117, 121", (117, 121)),
+                                      ("[117,121]", (117, 121))])
+def test_parse_shards(raw, want):
+    from containers.scheduler_control.scorer.main import _parse_shards
+    assert _parse_shards(raw) == want
