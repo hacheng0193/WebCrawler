@@ -262,3 +262,73 @@ def test_shard_filter_rejects_empty_or_out_of_range(tmp_path, shards):
 def test_parse_shards(raw, want):
     from containers.scheduler_control.scorer.main import _parse_shards
     assert _parse_shards(raw) == want
+
+
+# --- zero_sweep_all_domains: the sweep also takes domain_score > 0 rows (backfill tail) --------
+
+def _gates_at(rev_sql_svc):
+    cur = Cursor([[("a",)], []])
+    rev_sql_svc._claim_zero_sweep(cur, 7, 32, 48)
+    return cur.executed
+
+
+def test_all_domains_drops_only_the_domain_score_gate(tmp_path):
+    (find, fp), (claim, cp) = _gates_at(sweeper(tmp_path, zero_sweep_all_domains=True))
+    for q in (find, claim):
+        assert "domain_score" not in q
+        for rule in ("u.should_crawl = TRUE", "u.first_seen < NOW() - make_interval(days => %s)",
+                     "url_score <= 1.0",
+                     "u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz",
+                     "LEFT JOIN domain_state d ON d.domain_id = u.domain_id"):
+            assert rule in q
+    assert "FOR UPDATE" not in find and "FOR UPDATE OF u SKIP LOCKED" in claim
+    assert fp == (32, 48, 0, T, 3) and cp == (0, T, ["a"], 3)
+
+
+# The SQL the sweep sent before zero_sweep_all_domains existed (3eccc5f), byte for byte.
+_PRE_ALL_DOMAINS_GATE = """
+            u.should_crawl = TRUE
+            AND u.first_seen < NOW() - make_interval(days => %s)
+            AND (url_score IS NULL OR url_score <= 1.0)
+            AND (u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)
+            AND COALESCE(d.domain_score, 0) = 0
+        """
+_PRE_ALL_DOMAINS_WINDOW_GATE = """
+            u.should_crawl = TRUE
+            AND u.first_seen < NOW() - make_interval(days => %s)
+            AND (url_score IS NULL OR url_score <= 1.0)
+         AND (((u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)
+            AND COALESCE(d.domain_score, 0) = 0)
+             OR (u.first_seen >= %s::timestamptz AND u.first_seen < %s::timestamptz
+                AND (u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)))
+"""
+
+
+@pytest.mark.parametrize("kw,want", [({}, _PRE_ALL_DOMAINS_GATE),
+                                     ({"zero_sweep_recent_before": T2}, _PRE_ALL_DOMAINS_WINDOW_GATE)])
+def test_all_domains_off_keeps_the_previous_sql(tmp_path, kw, want):
+    for flag in ({}, {"zero_sweep_all_domains": False}):
+        gates, _ = sweeper(tmp_path, **kw, **flag)._zero_sweep_gates()
+        assert gates == want
+
+
+def test_all_domains_with_window_ors_both_scopes(tmp_path):
+    svc = sweeper(tmp_path, zero_sweep_all_domains=True, zero_sweep_recent_before=T2)
+    (find, fp), (claim, cp) = _gates_at(svc)
+    for q in (find, claim):
+        assert "domain_score" not in q
+        assert ("AND (((u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz))\n"
+                "             OR (u.first_seen >= %s::timestamptz") in q
+    assert fp == (32, 48, 0, T, T, T2, T2, 3)
+
+
+def test_all_domains_config_from_env_and_yaml(tmp_path, monkeypatch):
+    from containers.scheduler_control.scorer import main
+    name = f"{main.ENV_PREFIX}_ZERO_SWEEP_ALL_DOMAINS"
+    monkeypatch.delenv(name, raising=False)
+    assert main._env_bool(name, bool({}.get("zero_sweep_all_domains", False))) is False
+    assert main._env_bool(name, bool({"zero_sweep_all_domains": True}.get("zero_sweep_all_domains"))) is True
+    monkeypatch.setenv(name, "true")
+    assert main._env_bool(name, False) is True
+    monkeypatch.setenv(name, "false")
+    assert main._env_bool(name, True) is False

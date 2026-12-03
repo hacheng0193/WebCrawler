@@ -105,6 +105,11 @@ class GoldenDiscoveryRankerConfig:
     #     separate container with its own zero_sweep_state_dir clear one hot shard ahead of the
     #     full sweep; its chunk markers then cover only these shards.
     zero_sweep_shards: Optional[tuple[int, ...]] = None
+    #   zero_sweep_all_domains: drop the domain_score = 0 condition from scope 1, so the sweep also
+    #     rescores rows of domain_score > 0 domains scored before T (the steering backfill's scope).
+    #     For the backfill tail: the steering claim is serialized per shard (all workers race for the
+    #     same top candidates), while hash slices give every sweep worker disjoint rows.
+    zero_sweep_all_domains: bool = False
 
 
 def _parse_ts(value: str) -> datetime:
@@ -385,16 +390,19 @@ class GoldenDiscoveryRankerService:
             AND u.first_seen < NOW() - make_interval(days => %s)
             AND {MANUAL_PRIORITY_EXCLUDED}
         """
-        zero = """(u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)
+        zero = """(u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)"""
+        if not self.cfg.zero_sweep_all_domains:
+            zero += """
             AND COALESCE(d.domain_score, 0) = 0"""
         params = [self.cfg.min_age_days, self.cfg.rescore_before]
         if not self.cfg.zero_sweep_recent_before:
+            domain_gate = ("" if self.cfg.zero_sweep_all_domains
+                           else "\n            AND COALESCE(d.domain_score, 0) = 0")
             return f"""
             u.should_crawl = TRUE
             AND u.first_seen < NOW() - make_interval(days => %s)
             AND {MANUAL_PRIORITY_EXCLUDED}
-            AND (u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)
-            AND COALESCE(d.domain_score, 0) = 0
+            AND (u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz){domain_gate}
         """, params
         recent = """u.first_seen >= %s::timestamptz AND u.first_seen < %s::timestamptz
                 AND (u.url_score_updated_at IS NULL OR u.url_score_updated_at < %s::timestamptz)"""

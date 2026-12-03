@@ -226,3 +226,55 @@ class ZeroSweepRecentWindowDatabaseTest(ZeroSweepDatabaseTest):
         c.rollback()
         self.assertFalse({u for u in got if "/new" in u})
         self.assertNotIn("https://zs.invalid/2/039", got)
+
+
+@unittest.skipUnless(os.environ.get("RANKER_CLAIM_TEST_DSN"), "set RANKER_CLAIM_TEST_DSN")
+class ZeroSweepAllDomainsDatabaseTest(ZeroSweepDatabaseTest):
+    """zero_sweep_all_domains: rows scored before T in ANY domain, domain_score > 0 included."""
+
+    def setUp(self):
+        super().setUp()
+        new = NOW - timedelta(hours=1)
+        with self.admin.cursor() as cur:
+            # Ineligible variants in the golden (domain_score 0.8) domain
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=%s WHERE url LIKE 'https://zs.invalid/1/00%%'", (new,))  # rescored after T: 1/000-009
+            cur.execute("UPDATE url_state_current_000 SET should_crawl=FALSE WHERE url='https://zs.invalid/1/010'")
+            cur.execute("UPDATE url_state_current_000 SET url_score=3.0 WHERE url='https://zs.invalid/1/011'")
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL WHERE url='https://zs.invalid/1/012'")  # never scored: eligible
+        self.golden = {f"https://zs.invalid/1/{i:03d}" for i in range(12, 40)}
+        self.expected |= self.golden
+
+    def svc(self, batch=1000, **kw):
+        kw.setdefault("zero_sweep_all_domains", True)
+        return super().svc(batch, **kw)
+
+    def test_disjoint_from_the_steering_backfill(self):
+        # Not disjoint by design: the sweep takes over the steering backfill's rows (minus the
+        # never-scored one, which the steering claim leaves out without include_unscored).
+        c = self.conn()
+        with c.cursor() as cur:
+            steering = {r[0] for r in GoldenDiscoveryRankerService(GoldenDiscoveryRankerConfig(
+                total_shards=1, num_workers=1, worker_id=0, batch_size=1000, scan_interval_sec=60,
+                max_batches_per_shard=1, domain_priority_steering_enabled=True, rescore_ttl_days=5,
+                min_age_days=3, rescore_before=T), Session=None, scorer=None)._claim_steering_batch(cur, 0)}
+        c.rollback()
+        self.assertEqual(steering, self.golden)
+        self.assertLessEqual(steering, set(self.claim(0, 65536)))
+
+    def test_without_flag_golden_rows_are_not_claimed(self):
+        c = self.conn()
+        with c.cursor() as cur:
+            got = {r[0] for r in self.svc(zero_sweep_all_domains=False)._claim_zero_sweep(cur, 0, 0, 65536)}
+        c.rollback()
+        self.assertFalse(got & self.golden)
+        self.assertEqual(got, self.expected - self.golden)
+
+    def test_row_locked_by_the_steering_backfill_is_skipped_and_chunk_left_unfinished(self):
+        blocker = self.conn()
+        with blocker.cursor() as cur:  # a steering worker holding its claim
+            cur.execute("SELECT url FROM url_state_current_000 WHERE url='https://zs.invalid/1/020' FOR UPDATE")
+        c = self.conn(); svc = self.svc()
+        with c.cursor() as cur:
+            got = {r[0] for r in svc._claim_zero_sweep(cur, 0, 0, 65536)}
+        self.assertEqual(got, self.expected - {"https://zs.invalid/1/020"})
+        self.assertTrue(svc._zero_sweep_short)

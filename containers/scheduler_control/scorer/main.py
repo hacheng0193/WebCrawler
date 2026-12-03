@@ -239,6 +239,8 @@ def main() -> None:
                                           str(scorer_raw.get("zero_sweep_recent_before") or "")) or None,
         zero_sweep_shards=_parse_shards(_env_str(f"{ENV_PREFIX}_ZERO_SWEEP_SHARDS",
                                                  str(scorer_raw.get("zero_sweep_shards") or ""))),
+        zero_sweep_all_domains=_env_bool(f"{ENV_PREFIX}_ZERO_SWEEP_ALL_DOMAINS",
+                                         bool(scorer_raw.get("zero_sweep_all_domains", False))),
     )
     zs = "enabled" if cfg.zero_sweep_enabled else "disabled"
     logger.info(
@@ -248,6 +250,7 @@ def main() -> None:
                "sweep_workers": cfg.zero_sweep_workers, "hash_width": cfg.zero_sweep_hash_width,
                "chunk_width": cfg.zero_sweep_chunk_width, "state_dir": cfg.zero_sweep_state_dir,
                "recent_before": cfg.zero_sweep_recent_before,
+               "all_domains": cfg.zero_sweep_all_domains,
                "shards": list(cfg.zero_sweep_shards) if cfg.zero_sweep_shards else "all"},
     )
     logger.info(
