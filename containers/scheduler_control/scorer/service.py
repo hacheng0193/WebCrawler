@@ -453,11 +453,25 @@ class GoldenDiscoveryRankerService:
         self._zero_sweep_short = len(fetched) < len(candidates)
         return fetched
 
+    def _zero_sweep_stagger(self, items: list) -> list:
+        """Rotate `items` so sweep worker idx starts at position idx * len / workers.
+
+        Without it every worker walks the shards in the same order and starts in the same corner
+        of the hash space, so all of them write to one shard's tablet at a time (12/03: 64 workers,
+        one shard, 6.6 s batches while every node idled at load ~45).
+        """
+        if not items:
+            return items
+        idx = self.cfg.worker_id - self.cfg.zero_sweep_first_worker_id
+        k = (idx * len(items)) // self.cfg.zero_sweep_workers % len(items)
+        return items[k:] + items[:k]
+
     def _zero_sweep_chunks(self) -> list[int]:
-        """Chunks owned by this sweep worker, in hash order."""
+        """Chunks owned by this sweep worker, in hash order rotated by the worker's stagger."""
         n_chunks = YB_HASH_SPACE // self.cfg.zero_sweep_chunk_width
         idx = self.cfg.worker_id - self.cfg.zero_sweep_first_worker_id
-        return [c for c in range(n_chunks) if c % self.cfg.zero_sweep_workers == idx]
+        return self._zero_sweep_stagger(
+            [c for c in range(n_chunks) if c % self.cfg.zero_sweep_workers == idx])
 
     def _zero_sweep_marker(self, chunk: int) -> str:
         return os.path.join(self.cfg.zero_sweep_state_dir, f"chunk_{chunk:04d}.done")
@@ -475,7 +489,7 @@ class GoldenDiscoveryRankerService:
         clean = True
         w = self.cfg.zero_sweep_hash_width
         start = chunk * self.cfg.zero_sweep_chunk_width
-        shards = self.cfg.zero_sweep_shards or range(self.cfg.total_shards)
+        shards = self._zero_sweep_stagger(list(self.cfg.zero_sweep_shards or range(self.cfg.total_shards)))
         for shard_id in shards:
             for lo in range(start, start + self.cfg.zero_sweep_chunk_width, w):
                 while True:

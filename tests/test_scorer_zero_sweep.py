@@ -332,3 +332,41 @@ def test_all_domains_config_from_env_and_yaml(tmp_path, monkeypatch):
     assert main._env_bool(name, False) is True
     monkeypatch.setenv(name, "false")
     assert main._env_bool(name, True) is False
+
+
+# --- stagger: workers start on different shards and hash blocks ------------------------------
+
+BIG = tuple(range(0, 250, 5))  # 50 shards, like the 12/03 tail run
+
+
+def test_stagger_spreads_the_first_shard_and_chunk_across_workers(tmp_path):
+    firsts, chunks = [], []
+    for wid in range(200, 264):
+        svc = sweeper(tmp_path, worker_id=wid, workers=64, total_shards=256, zero_sweep_shards=BIG)
+        firsts.append(svc._zero_sweep_stagger(list(BIG))[0])
+        chunks.append(svc._zero_sweep_chunks()[0])
+    # 64 workers over 50 shards: every shard is someone's first, none is shared by more than 2
+    assert set(firsts) == set(BIG)
+    assert max(firsts.count(s) for s in BIG) <= 2
+    # the first chunks span the whole hash space (16 blocks of 4096 values), 4 workers per block
+    blocks = [c * 64 // 4096 for c in chunks]
+    assert sorted(set(blocks)) == list(range(16)) and max(blocks.count(b) for b in blocks) == 4
+
+
+@pytest.mark.parametrize("workers", [1, 3, 16, 64])
+def test_stagger_keeps_each_worker_on_exactly_its_own_chunks(tmp_path, workers):
+    seen = []
+    for wid in range(200, 200 + workers):
+        own = sweeper(tmp_path, worker_id=wid, workers=workers)._zero_sweep_chunks()
+        assert all(c % workers == wid - 200 for c in own)
+        seen += own
+    assert sorted(seen) == list(range(1024))
+
+
+def test_stagger_visits_every_shard_once_per_slice(tmp_path, monkeypatch):
+    svc = sweeper(tmp_path, worker_id=230, workers=64, total_shards=256, zero_sweep_shards=BIG)
+    monkeypatch.setattr(svc, "_zero_sweep_chunks", lambda: [30])
+    calls = _fake_batches(svc, monkeypatch, {})
+    svc.run_once()
+    assert calls[0][0] != BIG[0]                       # does not start on the first shard
+    assert sorted(calls) == sorted((s, (lo, lo + 16)) for s in BIG for lo in range(1920, 1984, 16))
