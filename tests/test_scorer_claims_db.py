@@ -378,6 +378,32 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         self.assertEqual(rounds,9)  # 48 rows - 2 already done - 1 manual = 45 = 9 batches of 5
         self.assertEqual(sorted(v for k,v in seek._cursors.items()),[cutoff]*4)
 
+    def test_skip_unscored_backfill_leaves_never_scored_rows_and_finishes_the_rest(self):
+        cutoff=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+        self.reset(domains=4,per_domain=12)
+        never=[self.url(1,5),self.url(3,0),self.url(4,11)]
+        with self.admin.cursor() as cur:
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL WHERE url=ANY(%s)",(never,))
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NOW() WHERE url=ANY(%s)",
+                        ([self.url(2,0),self.url(2,7)],))
+        plain=self.ranker(5,rescore_before=cutoff,rescore_include_unscored=False)
+        seek=self.ranker(5,rescore_before=cutoff,rescore_cursor_reset_sec=3600,rescore_include_unscored=False)
+        done=[]
+        while True:
+            want=self.candidates(plain)
+            self.assertEqual(self.candidates(seek),want)
+            if not want:
+                break
+            self.assertFalse(set(want)&set(never))
+            self.mark_done(want);done+=want
+        self.assertEqual(len(done),48-2-3)
+        self.assertEqual(sorted(v for k,v in seek._cursors.items()),[cutoff]*4)
+        with self.admin.cursor() as cur:
+            cur.execute("SELECT count(*) FROM url_state_current_000 WHERE url_score_updated_at IS NULL")
+            self.assertEqual(cur.fetchone()[0],3)
+        # the default backfill still picks the never-scored rows up
+        self.assertEqual(set(self.candidates(self.ranker(5,rescore_before=cutoff))),set(never))
+
     def test_seek_cursor_picks_up_rows_that_age_in_below_it_after_reset(self):
         cutoff=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
         with self.admin.cursor() as cur:

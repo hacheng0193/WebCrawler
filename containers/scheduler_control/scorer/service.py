@@ -68,6 +68,13 @@ class GoldenDiscoveryRankerConfig:
     #     min_age_days, should_crawl or url_score changes) are picked up on the
     #     next pass. 0 = off (plain claim query).
     rescore_cursor_reset_sec: int = 0
+    #   rescore_include_unscored: backfill only (rescore_before set). False = claim only rows
+    #     scored before rescore_before and leave never-scored rows to the unscored_only
+    #     rescorer. The never-scored branch is searched per domain through the
+    #     unscored partial index (ordered by first_seen, not domain), so every domain
+    #     reads all unscored rows of the shard: O(domains x unscored rows), which
+    #     exceeds statement_timeout once a shard holds ~10^4-10^5 unscored rows.
+    rescore_include_unscored: bool = True
     #   score_change_min_dlogit: keep the stored url_score when the new score is
     #     within this many log-odds of it (only url_score_updated_at advances, so
     #     the offerer's url_score index entry is not rewritten). 0 = always write.
@@ -121,6 +128,8 @@ class GoldenDiscoveryRankerService:
     ):
         if cfg.statement_timeout_sec <= 0:
             raise ValueError("statement_timeout_sec must be positive")
+        if not cfg.rescore_include_unscored and not cfg.rescore_before:
+            raise ValueError("rescore_include_unscored=false needs rescore_before (backfill only)")
         self.cfg = cfg
         self.Session = Session
         self.scorer = scorer
@@ -188,7 +197,10 @@ class GoldenDiscoveryRankerService:
         """
         gate_params = [self.cfg.min_age_days]
         base_gates, base_params = gates, list(gate_params)
-        if self.cfg.rescore_before:
+        if self.cfg.rescore_before and not self.cfg.rescore_include_unscored:
+            gates += " AND u.url_score_updated_at < %s::timestamptz"
+            gate_params.append(self.cfg.rescore_before)
+        elif self.cfg.rescore_before:
             gates += """ AND (u.url_score_updated_at IS NULL
                 OR u.url_score_updated_at < %s::timestamptz)"""
             gate_params.append(self.cfg.rescore_before)
@@ -263,7 +275,21 @@ class GoldenDiscoveryRankerService:
         known = [(d, lo) for (s, d), lo in self._cursors.items() if s == shard_id]
         cutoff = self.cfg.rescore_before
         # base = every gate except the rescore clause, which is split into a NULL branch
-        # (never-scored rows, no cursor) and a bounded range branch.
+        # (never-scored rows, no cursor) and a bounded range branch. Without
+        # rescore_include_unscored the NULL branch is left out.
+        if self.cfg.rescore_include_unscored:
+            null_branch = f"""(SELECT u.url, u.url_score_updated_at
+                     FROM {table} u
+                     WHERE u.domain_id = d.domain_id AND {base}
+                       AND u.url_score_updated_at IS NULL
+                     LIMIT %s)
+                    UNION ALL
+                    """
+            null_params = base_params + [self.cfg.batch_size]
+            range_alias = ""
+        else:
+            # A lone parenthesized SELECT cannot take the outer LIMIT below; select from it.
+            null_branch, null_params, range_alias = "SELECT * FROM ", [], " r"
         cur.execute(
             f"""
             WITH dom AS (
@@ -277,13 +303,7 @@ class GoldenDiscoveryRankerService:
                 SELECT d.domain_id, d.domain_score, u.url, u.url_score_updated_at
                 FROM dom d
                 CROSS JOIN LATERAL (
-                    (SELECT u.url, u.url_score_updated_at
-                     FROM {table} u
-                     WHERE u.domain_id = d.domain_id AND {base}
-                       AND u.url_score_updated_at IS NULL
-                     LIMIT %s)
-                    UNION ALL
-                    (SELECT u.url, u.url_score_updated_at
+                    {null_branch}(SELECT u.url, u.url_score_updated_at
                      FROM {table} u
                      WHERE u.domain_id = d.domain_id AND {base}
                        AND u.url_score_updated_at >= COALESCE(d.lo, '-infinity'::timestamptz)
@@ -291,7 +311,7 @@ class GoldenDiscoveryRankerService:
                      -- NULLS FIRST matches the rescore index; without it the planner sorts
                      -- the whole domain range.
                      ORDER BY u.url_score_updated_at ASC NULLS FIRST
-                     LIMIT %s)
+                     LIMIT %s){range_alias}
                     LIMIT %s
                 ) u
             )
@@ -306,7 +326,7 @@ class GoldenDiscoveryRankerService:
                        FROM cand GROUP BY domain_id) a ON a.domain_id = d.domain_id
             """,
             tuple([[d for d, _ in known], [lo for _, lo in known], shard_id, cutoff]
-                  + base_params + [self.cfg.batch_size]
+                  + null_params
                   + base_params + [cutoff, self.cfg.batch_size, self.cfg.batch_size,
                                    self.cfg.batch_size]),
         )

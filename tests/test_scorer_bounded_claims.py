@@ -163,3 +163,43 @@ def test_cursor_reset_forgets_cursors(monkeypatch):
     cur = Cursor([[]])
     r._claim_steering_batch(cur, 7)
     assert cur.executed[0][1][:2] == ([], [])
+
+
+# --- backfill without the never-scored branch (rescore_include_unscored=False) ---
+
+def test_skip_unscored_drops_the_null_branch_from_the_cursor_search_and_the_claim():
+    r = ranker(rescore_before=T, rescore_cursor_reset_sec=1800, rescore_include_unscored=False)
+    lo = "2026-11-20 00:00:00+00"
+    cur = Cursor([[("a", None, None, None), (None, 11, 1, lo), (None, 12, 0, None)], [("a",)]])
+    assert r._claim_steering_batch(cur, 7) == [("a",)]
+    (discovery, dparams), (claim, cparams) = cur.executed
+    assert "url_score_updated_at IS NULL" not in discovery
+    assert "UNION ALL" in discovery  # only the final candidates/cursor-stats union is left
+    assert "u.url_score_updated_at >= COALESCE(d.lo" in discovery
+    # ids, los, shard, cutoff, min_age, cutoff, batch x3: no params for a NULL branch
+    assert dparams == ([], [], 7, T, r.cfg.min_age_days, T, 3, 3, 3)
+    assert "url_score_updated_at IS NULL" not in claim
+    assert "u.url_score_updated_at < %s::timestamptz" in claim and cparams[1] == T
+    assert r._cursors == {(7, 11): lo, (7, 12): T}
+
+
+def test_skip_unscored_plain_search_has_no_null_branch():
+    r = ranker(rescore_before=T, rescore_include_unscored=False)
+    cur = Cursor([[]])
+    r._claim_steering_batch(cur, 7)
+    query, params = cur.executed[0]
+    assert "url_score_updated_at IS NULL" not in query
+    assert "u.url_score_updated_at < %s::timestamptz" in query and params[1] == T
+
+
+def test_default_keeps_the_null_branch():
+    for kw in ({"rescore_before": T}, {"rescore_before": T, "rescore_cursor_reset_sec": 1800}):
+        cur = Cursor([[]])
+        ranker(**kw)._claim_steering_batch(cur, 7)
+        assert "url_score_updated_at IS NULL" in cur.executed[0][0]
+
+
+def test_skip_unscored_needs_a_backfill_cutoff():
+    import pytest
+    with pytest.raises(ValueError, match="rescore_include_unscored"):
+        ranker(rescore_include_unscored=False)

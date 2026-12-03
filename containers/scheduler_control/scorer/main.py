@@ -215,6 +215,10 @@ def main() -> None:
             f"{ENV_PREFIX}_SCORE_CHANGE_MIN_DLOGIT",
             float(scorer_raw.get("score_change_min_dlogit", 0.0)),
         ),
+        rescore_include_unscored=_env_bool(
+            f"{ENV_PREFIX}_RESCORE_INCLUDE_UNSCORED",
+            bool(scorer_raw.get("rescore_include_unscored", True)),
+        ),
     )
     logger.info(
         f"{SERVICE_NAME}.rescore_gate",
@@ -223,7 +227,8 @@ def main() -> None:
                "rescore_before": cfg.rescore_before, "rescore_ttl_days": cfg.rescore_ttl_days,
                "min_age_days": cfg.min_age_days, "score_change_min_dlogit": cfg.score_change_min_dlogit,
                "seek_cursor": bool(cfg.rescore_before) and cfg.rescore_cursor_reset_sec > 0,
-               "rescore_cursor_reset_sec": cfg.rescore_cursor_reset_sec},
+               "rescore_cursor_reset_sec": cfg.rescore_cursor_reset_sec,
+               "include_unscored": cfg.rescore_include_unscored},
     )
 
     svc = GoldenDiscoveryRankerService(cfg=cfg, Session=Session, scorer=scorer,
